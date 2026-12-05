@@ -31,7 +31,8 @@ import java.security.SecureRandom
  * Si l'un des deux mécanismes (X25519 ou ML-KEM) tient, la conversation reste secrète.
  */
 object Protocol {
-    const val VERSION: Byte = 1
+    /** v2 : chaque message porte un CRC32 (voir Framing.kt), incompatible avec v1. */
+    const val VERSION: Byte = 2
     const val HELLO_I: Byte = 0x01
     const val HELLO_R: Byte = 0x02
     const val DATA: Byte = 0x03
@@ -118,6 +119,26 @@ internal object Prim {
 
     fun decodeName(bytes: ByteArray): String = String(bytes, Charsets.UTF_8).take(Protocol.MAX_NAME)
 
+    /**
+     * Génère une paire ML-KEM et vérifie qu'elle fonctionne sur CE téléphone (encapsulation puis
+     * décapsulation avec soi-même) avant de l'envoyer. Une clé abîmée par le téléphone lui-même
+     * est ainsi détectée ici, avec un message clair, plutôt que chez l'autre.
+     */
+    fun selfTestedKemKeyPair(rnd: SecureRandom): Pair<MLKEMPrivateKeyParameters, ByteArray> {
+        repeat(3) {
+            val kp = MLKEMKeyPairGenerator().apply { init(MLKEMKeyGenerationParameters(rnd, Protocol.KEM_PARAMS)) }
+                .generateKeyPair()
+            val priv = kp.private as MLKEMPrivateKeyParameters
+            val pub = (kp.public as MLKEMPublicKeyParameters).encoded
+            val ok = runCatching {
+                val enc = MLKEMGenerator(rnd).generateEncapsulated(MLKEMPublicKeyParameters(Protocol.KEM_PARAMS, pub))
+                MLKEMExtractor(priv).extractSecret(enc.encapsulation).contentEquals(enc.secret)
+            }.getOrDefault(false)
+            if (pub.size == Protocol.KEM_PUB_LEN && ok) return priv to pub
+        }
+        throw ProtocolException("ML-KEM self-test failed on this phone: please report your phone model")
+    }
+
     fun concat(vararg parts: ByteArray): ByteArray =
         ByteArrayOutputStream().apply { parts.forEach { write(it) } }.toByteArray()
 }
@@ -133,10 +154,8 @@ class HandshakeInitiator(
     val hello: ByteArray
 
     init {
-        val kp = MLKEMKeyPairGenerator().apply { init(MLKEMKeyGenerationParameters(rnd, Protocol.KEM_PARAMS)) }
-            .generateKeyPair()
-        kemPriv = kp.private as MLKEMPrivateKeyParameters
-        val kemPub = (kp.public as MLKEMPublicKeyParameters).encoded
+        val (priv, kemPub) = Prim.selfTestedKemKeyPair(rnd)
+        kemPriv = priv
         hello = Prim.concat(
             byteArrayOf(Protocol.HELLO_I, Protocol.VERSION),
             identity.publicKey, eph.generatePublicKey().encoded, kemPub, Prim.encodeName(name),
@@ -145,8 +164,8 @@ class HandshakeInitiator(
 
     fun finish(helloR: ByteArray): SessionKeys {
         val fixed = 2 + 32 + 32 + Protocol.KEM_CT_LEN
-        if (helloR.size < fixed || helloR[0] != Protocol.HELLO_R) throw ProtocolException("invalid response")
-        if (helloR[1] != Protocol.VERSION) throw ProtocolException("incompatible version")
+        if (helloR.size !in fixed..fixed + Protocol.MAX_NAME || helloR[0] != Protocol.HELLO_R) throw ProtocolException("invalid response")
+        if (helloR[1] != Protocol.VERSION) throw ProtocolException("incompatible version: update OffGrid Talk on both phones")
         var o = 2
         val sR = helloR.copyOfRange(o, o + 32); o += 32
         val eR = helloR.copyOfRange(o, o + 32); o += 32
@@ -177,8 +196,8 @@ object HandshakeResponder {
 
     fun respond(identity: Identity, name: String, helloI: ByteArray, rnd: SecureRandom = SecureRandom()): Result {
         val fixed = 2 + 32 + 32 + Protocol.KEM_PUB_LEN
-        if (helloI.size < fixed || helloI[0] != Protocol.HELLO_I) throw ProtocolException("invalid opening message")
-        if (helloI[1] != Protocol.VERSION) throw ProtocolException("version incompatible")
+        if (helloI.size !in fixed..fixed + Protocol.MAX_NAME || helloI[0] != Protocol.HELLO_I) throw ProtocolException("invalid opening message")
+        if (helloI[1] != Protocol.VERSION) throw ProtocolException("incompatible version: update OffGrid Talk on both phones")
         var o = 2
         val sI = helloI.copyOfRange(o, o + 32); o += 32
         val eI = helloI.copyOfRange(o, o + 32); o += 32
@@ -186,7 +205,11 @@ object HandshakeResponder {
         val peerName = Prim.decodeName(helloI.copyOfRange(o, helloI.size))
 
         val eph = X25519PrivateKeyParameters(rnd)
-        val enc = MLKEMGenerator(rnd).generateEncapsulated(MLKEMPublicKeyParameters(Protocol.KEM_PARAMS, kemPub))
+        val enc = try {
+            MLKEMGenerator(rnd).generateEncapsulated(MLKEMPublicKeyParameters(Protocol.KEM_PARAMS, kemPub))
+        } catch (e: Exception) {
+            throw ProtocolException("the other phone's key arrived damaged (${e.message}); please call again")
+        }
         val helloR = Prim.concat(
             byteArrayOf(Protocol.HELLO_R, Protocol.VERSION),
             identity.publicKey, eph.generatePublicKey().encoded, enc.encapsulation, Prim.encodeName(name),
