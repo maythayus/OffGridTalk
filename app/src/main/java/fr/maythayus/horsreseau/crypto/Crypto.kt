@@ -21,7 +21,7 @@ import java.io.ByteArrayOutputStream
 import java.security.SecureRandom
 
 /**
- * Protocole Hors Réseau v1 : poignée de main hybride classique + post-quantique.
+ * Protocole OffGrid Talk v1 : poignée de main hybride classique + post-quantique.
  *
  *  - X25519 (3 échanges Diffie-Hellman : éphémère/éphémère, statique/éphémère, éphémère/statique)
  *  - ML-KEM-1024 (FIPS 203, niveau de sécurité NIST le plus élevé, résiste à un ordinateur quantique)

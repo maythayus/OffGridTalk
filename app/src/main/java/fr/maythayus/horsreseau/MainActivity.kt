@@ -248,7 +248,7 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         val pad = (12 * resources.displayMetrics.density).toInt()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
 
-        root.addView(TextView(this).apply { text = "Hors Réseau"; textSize = 22f; setTypeface(null, Typeface.BOLD) })
+        root.addView(TextView(this).apply { text = getString(R.string.app_name); textSize = 22f; setTypeface(null, Typeface.BOLD) })
         capsView = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 11f }
         root.addView(capsView)
 

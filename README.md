@@ -1,41 +1,48 @@
-# Hors Réseau
+# OffGrid Talk
 
-Messagerie **chiffrée de bout en bout**, **sans réseau, sans SIM, sans compte**, de téléphone à téléphone en Bluetooth basse énergie.
+**End-to-end encrypted** messaging and **walkie-talkie** for Android, **with no network, no SIM card and no account**: phone to phone over Bluetooth Low Energy.
 
-## Compatibilité
-| Génération | Android | Mode utilisé |
+Inspired by the "Offline Communication" feature of recent Xiaomi phones, but open source, encrypted, and working on any Android phone since 2014.
+
+## Compatibility
+| Generation | Android | Mode used |
 |---|---|---|
-| Bluetooth 4 (2014 →) | 5.0 → 7.1 | Annonce + connexion BLE classique |
-| Bluetooth 5 (2017 →) | 8.0 → | 2M PHY, annonces étendues |
-| Bluetooth 5 longue portée | 8.0 → 16+ | **Coded PHY S8** (portée ×2 à ×4) |
+| Bluetooth 4 (2014 →) | 5.0 → 7.1 | Standard BLE advertising + connection |
+| Bluetooth 5 (2017 →) | 8.0 → | 2M PHY, extended advertising |
+| Bluetooth 5 long range | 8.0 → 16+ | **Coded PHY S8** (2× to 4× the range) |
 
-Un téléphone récent émet **en même temps** en classique (pour les anciens) et en longue portée (pour les récents) : tout le monde se voit.
+A recent phone advertises in **both** modes at the same time: standard (for older phones) and long range (for newer ones), so every phone can see every other phone. On launch, the app shows a capability report for the phone, from tier A (long range) to tier E (no BLE).
 
-## Chiffrement (protocole v1)
-- Échange de clés **hybride** : X25519 (3 Diffie-Hellman) + **ML-KEM-1024** (post-quantique, FIPS 203, niveau NIST 5)
-- Dérivation **HKDF-SHA-512**, salée par l'empreinte SHA-512 de toute la poignée de main
-- Messages **ChaCha20-Poly1305** (clé 256 bits), compteur anti-rejeu
-- **Code de sécurité** de 30 chiffres à comparer de vive voix (protège contre l'interception)
+## Encryption (protocol v1)
+- **Hybrid** key exchange: X25519 (3 Diffie-Hellman exchanges) + **ML-KEM-1024** (post-quantum, FIPS 203, NIST level 5)
+- Key derivation with **HKDF-SHA-512**, salted with the SHA-512 hash of the whole handshake
+- Messages encrypted with **ChaCha20-Poly1305** (256-bit keys), with a counter that rejects replayed messages
+- A 30-digit **safety code** to compare out loud: if it matches on both screens, nobody is intercepting the conversation
 
-## Talkie-walkie
-Bouton « Appuyer pour parler » : on parle chacun son tour, comme avec un vrai talkie-walkie.
-- Codec **AMR-NB** (celui des appels GSM), présent sur tous les Android sans bibliothèque native
-- 12,2 kbit/s en mode normal, **4,75 kbit/s** en portée maximale (Coded S8)
-- Paquets de 200 ms, chiffrés comme les messages ; un paquet en retard est jeté pour rester en direct
+## Walkie-talkie
+"Push to talk" button: you take turns speaking, just like a real walkie-talkie.
+- **AMR-NB** codec (the one used for GSM calls), built into every Android version with no native library
+- 12.2 kbit/s in normal mode, **4.75 kbit/s** in maximum range mode (Coded S8)
+- 200 ms packets, encrypted like text messages; a late packet is dropped so the audio stays live
+
+## Download
+Latest version: [Releases](https://github.com/maythayus/OffGridTalk/releases). Install the APK on **two** phones.
+
+1. On the first phone, tap "Être visible" (be visible).
+2. On the second phone, tap "Chercher" (search), then tap the phone that was found.
+3. Check that the safety code is the same on both screens, then hold the button and talk.
 
 ## Build
 ```
-source ../env.sh && ./gradlew testDebugUnitTest assembleDebug
+./gradlew testDebugUnitTest assembleDebug
 ```
 
-## Limites v0.1
-- Application au premier plan uniquement
-- Non compatible avec « Xiaomi Offline Communication » (protocole fermé)
+## Limitations (v0.1)
+- The app must stay open on screen
+- The interface is in French for now
+- Not compatible with Xiaomi "Offline Communication" (closed protocol)
 
-## Télécharger
-Dernière version : [Releases](https://github.com/maythayus/HorsReseau/releases). Installer l'APK sur **deux** téléphones.
+## Author
+maythayus · [YouTube](https://www.youtube.com/@maythayus1) · [SoundCloud](https://soundcloud.com/user-807863479-448305626)
 
-## Créateur
-maythayus — [YouTube](https://www.youtube.com/@maythayus1) · [SoundCloud](https://soundcloud.com/user-807863479-448305626)
-
-Licence MIT.
+MIT License.

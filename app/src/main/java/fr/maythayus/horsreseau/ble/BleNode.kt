@@ -372,7 +372,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
                 val svc = g.getService(SERVICE)
                 val tx = svc?.getCharacteristic(TX)
                 rx = svc?.getCharacteristic(RX)
-                if (tx == null || rx == null) { listener.onLog("Ce n'est pas un téléphone Hors Réseau"); g.disconnect(); return@post }
+                if (tx == null || rx == null) { listener.onLog("Ce n’est pas un téléphone OffGrid Talk"); g.disconnect(); return@post }
                 g.setCharacteristicNotification(tx, true)
                 val d = tx.getDescriptor(CCCD)
                 if (Build.VERSION.SDK_INT >= 33) {
