@@ -57,7 +57,7 @@ class Session(
                     handshake = null
                 }
                 Protocol.DATA -> {
-                    val plain = channel?.open(msg) ?: return listener.onError(this, "message illisible ou falsifié, ignoré")
+                    val plain = channel?.open(msg) ?: return listener.onError(this, "unreadable or tampered message, ignored")
                     when (plain.firstOrNull()) {
                         Protocol.INNER_CONFIRM -> if (!confirmed) { confirmed = true; listener.onSecured(this) }
                         Protocol.INNER_TEXT -> listener.onText(this, String(plain, 1, plain.size - 1, Charsets.UTF_8))

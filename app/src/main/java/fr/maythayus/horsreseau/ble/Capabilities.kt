@@ -21,11 +21,11 @@ class Capabilities(
     val maxAdvData: Int,
 ) {
     enum class Tier(val label: String) {
-        LONG_RANGE("A · Longue portée (Bluetooth 5 Coded PHY)"),
+        LONG_RANGE("A · Long range (Bluetooth 5 Coded PHY)"),
         BLE5("B · Bluetooth 5 standard"),
-        BLE4("C · Bluetooth 4 (émission + réception)"),
-        CENTRAL_ONLY("D · Peut appeler, ne peut pas être trouvé"),
-        NONE("E · Pas de Bluetooth basse énergie"),
+        BLE4("C · Bluetooth 4 (send + receive)"),
+        CENTRAL_ONLY("D · Can call, cannot be found"),
+        NONE("E · No Bluetooth Low Energy"),
     }
 
     val tier: Tier
@@ -39,16 +39,16 @@ class Capabilities(
 
     fun report(): String = buildString {
         appendLine("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API $sdk)")
-        appendLine("Niveau : ${tier.label}")
-        appendLine("Bluetooth activé : ${yes(enabled)}")
-        appendLine("Émission (être trouvé) : ${yes(canAdvertise)}")
-        appendLine("Longue portée Coded PHY : ${yes(coded)}")
-        appendLine("Débit 2M PHY : ${yes(phy2m)}")
-        append("Annonces étendues : ${yes(extendedAdv)}")
-        if (extendedAdv) append(" ($maxAdvData octets)")
+        appendLine("Tier: ${tier.label}")
+        appendLine("Bluetooth on: ${yes(enabled)}")
+        appendLine("Advertising (can be found): ${yes(canAdvertise)}")
+        appendLine("Long range Coded PHY: ${yes(coded)}")
+        appendLine("2M PHY speed: ${yes(phy2m)}")
+        append("Extended advertising: ${yes(extendedAdv)}")
+        if (extendedAdv) append(" ($maxAdvData bytes)")
     }
 
-    private fun yes(b: Boolean) = if (b) "oui" else "non"
+    private fun yes(b: Boolean) = if (b) "yes" else "no"
 
     companion object {
         fun adapter(ctx: Context): BluetoothAdapter? =

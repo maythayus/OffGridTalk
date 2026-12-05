@@ -84,7 +84,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
 
     fun startVisible() {
         if (server != null) return
-        val s = manager.openGattServer(ctx, serverCallback) ?: run { listener.onLog("Serveur GATT indisponible"); return }
+        val s = manager.openGattServer(ctx, serverCallback) ?: run { listener.onLog("GATT server unavailable"); return }
         val service = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         service.addCharacteristic(
             BluetoothGattCharacteristic(
@@ -113,15 +113,15 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
     }
 
     private fun startAdvertising() {
-        val advertiser = adapter.bluetoothLeAdvertiser ?: run { listener.onLog("Ce téléphone ne peut pas émettre"); return }
+        val advertiser = adapter.bluetoothLeAdvertiser ?: run { listener.onLog("This phone cannot advertise"); return }
         val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE)).setIncludeDeviceName(false).build()
 
         // 1) Annonce classique : vue par TOUS les téléphones BLE, même de 2014.
         val cb = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) =
-                main.post { listener.onLog("Visible (Bluetooth classique)") }.let { }
+                main.post { listener.onLog("Visible (standard Bluetooth)") }.let { }
             override fun onStartFailure(errorCode: Int) =
-                main.post { listener.onLog("Annonce classique refusée (code $errorCode)") }.let { }
+                main.post { listener.onLog("Standard advertising refused (code $errorCode)") }.let { }
         }
         advertiser.startAdvertising(
             AdvertiseSettings.Builder()
@@ -139,8 +139,8 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
                 override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
                     main.post {
                         listener.onLog(
-                            if (status == ADVERTISE_SUCCESS) "Visible en longue portée (Coded PHY, $txPower dBm)"
-                            else "Longue portée refusée (code $status), mode classique seul",
+                            if (status == ADVERTISE_SUCCESS) "Visible in long range (Coded PHY, $txPower dBm)"
+                            else "Long range refused (code $status), standard mode only",
                         )
                     }
                 }
@@ -177,7 +177,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         private val queue = ArrayDeque<ByteArray>()
         private var busy = false
 
-        override val description get() = "${device.address} (il m'a appelé)"
+        override val description get() = "${device.address} (called me)"
         override val maxChunk get() = minOf(mtu, WANTED_MTU) - 3
         override val pending get() = queue.size
 
@@ -209,7 +209,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) = main.post {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 serverLinks[device.address] = ServerLink(device)
-                listener.onLog("Appel entrant de ${device.address}")
+                listener.onLog("Incoming call from ${device.address}")
             } else {
                 serverLinks.remove(device.address)?.let { listener.onLinkClosed(it) }
             }
@@ -273,12 +273,12 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
                 main.post { listener.onPeerFound(Peer(result.device, result.rssi, longRange)) }
             }
             override fun onScanFailed(errorCode: Int) {
-                main.post { listener.onLog("Recherche impossible (code $errorCode)"); scanCb = null }
+                main.post { listener.onLog("Search failed (code $errorCode)"); scanCb = null }
             }
         }
         scanner.startScan(filters, sb.build(), cb)
         scanCb = cb
-        listener.onLog("Recherche en cours…")
+        listener.onLog("Searching…")
     }
 
     fun stopScan() {
@@ -302,12 +302,12 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         private var ready = false
         var phyLabel = "1M"
 
-        override val description get() = "${peer.address} (je l'ai appelé · PHY $phyLabel)"
+        override val description get() = "${peer.address} (I called · PHY $phyLabel)"
         override val maxChunk get() = minOf(mtu, WANTED_MTU) - 3
         override val pending get() = queue.size
 
         fun start() {
-            listener.onLog("Connexion à ${peer.address}…")
+            listener.onLog("Connecting to ${peer.address}…")
             gatt = when {
                 Build.VERSION.SDK_INT >= 26 -> {
                     var mask = BluetoothDevice.PHY_LE_1M_MASK
@@ -358,7 +358,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
                 } else {
                     g.close()
                     ready = false
-                    listener.onLog("Déconnecté de ${peer.address} (statut $status)")
+                    listener.onLog("Disconnected from ${peer.address} (status $status)")
                     listener.onLinkClosed(this@ClientLink)
                 }
             }.let { }
@@ -372,7 +372,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
                 val svc = g.getService(SERVICE)
                 val tx = svc?.getCharacteristic(TX)
                 rx = svc?.getCharacteristic(RX)
-                if (tx == null || rx == null) { listener.onLog("Ce n’est pas un téléphone OffGrid Talk"); g.disconnect(); return@post }
+                if (tx == null || rx == null) { listener.onLog("Not an OffGrid Talk phone"); g.disconnect(); return@post }
                 g.setCharacteristicNotification(tx, true)
                 val d = tx.getDescriptor(CCCD)
                 if (Build.VERSION.SDK_INT >= 33) {
@@ -402,11 +402,11 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
 
             override fun onPhyUpdate(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) = main.post {
                 phyLabel = when (txPhy) {
-                    BluetoothDevice.PHY_LE_CODED -> if (maxRange) "Coded S8 (portée max)" else "Coded S2"
+                    BluetoothDevice.PHY_LE_CODED -> if (maxRange) "Coded S8 (max range)" else "Coded S2"
                     BluetoothDevice.PHY_LE_2M -> "2M"
                     else -> "1M"
                 }
-                listener.onLog("Mode radio : $phyLabel")
+                listener.onLog("Radio mode: $phyLabel")
             }.let { }
 
             // Android 13+ : la valeur arrive en paramètre.
@@ -415,7 +415,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
             }
 
             // Android 5 à 12.
-            @Deprecated("Remplacée en API 33")
+            @Deprecated("Replaced in API 33")
             override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
                 if (Build.VERSION.SDK_INT < 33 && c.uuid == TX) {
                     @Suppress("DEPRECATION")

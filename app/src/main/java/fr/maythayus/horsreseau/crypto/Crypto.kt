@@ -77,7 +77,7 @@ internal object Prim {
     fun dh(priv: X25519PrivateKeyParameters, pub: ByteArray): ByteArray {
         val out = ByteArray(32)
         X25519Agreement().apply { init(priv) }.calculateAgreement(X25519PublicKeyParameters(pub, 0), out, 0)
-        if (out.all { it == 0.toByte() }) throw ProtocolException("clé publique invalide")
+        if (out.all { it == 0.toByte() }) throw ProtocolException("invalid public key")
         return out
     }
 
@@ -145,8 +145,8 @@ class HandshakeInitiator(
 
     fun finish(helloR: ByteArray): SessionKeys {
         val fixed = 2 + 32 + 32 + Protocol.KEM_CT_LEN
-        if (helloR.size < fixed || helloR[0] != Protocol.HELLO_R) throw ProtocolException("réponse invalide")
-        if (helloR[1] != Protocol.VERSION) throw ProtocolException("version incompatible")
+        if (helloR.size < fixed || helloR[0] != Protocol.HELLO_R) throw ProtocolException("invalid response")
+        if (helloR[1] != Protocol.VERSION) throw ProtocolException("incompatible version")
         var o = 2
         val sR = helloR.copyOfRange(o, o + 32); o += 32
         val eR = helloR.copyOfRange(o, o + 32); o += 32
@@ -177,7 +177,7 @@ object HandshakeResponder {
 
     fun respond(identity: Identity, name: String, helloI: ByteArray, rnd: SecureRandom = SecureRandom()): Result {
         val fixed = 2 + 32 + 32 + Protocol.KEM_PUB_LEN
-        if (helloI.size < fixed || helloI[0] != Protocol.HELLO_I) throw ProtocolException("ouverture invalide")
+        if (helloI.size < fixed || helloI[0] != Protocol.HELLO_I) throw ProtocolException("invalid opening message")
         if (helloI[1] != Protocol.VERSION) throw ProtocolException("version incompatible")
         var o = 2
         val sI = helloI.copyOfRange(o, o + 32); o += 32

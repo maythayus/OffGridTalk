@@ -55,7 +55,7 @@ class MainActivity : Activity(), NodeListener, SessionListener {
     private var recorder: VoiceRecorder? = null
     private var player: VoicePlayer? = null
     private var talkingSession: Session? = null
-    private val time = SimpleDateFormat("HH:mm", Locale.FRANCE)
+    private val time = SimpleDateFormat("HH:mm", Locale.US)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -109,16 +109,16 @@ class MainActivity : Activity(), NodeListener, SessionListener {
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        if (hasPermissions()) ensureBluetoothOn() else log("Sans l'autorisation Bluetooth, l'appli ne peut rien faire.")
+        if (hasPermissions()) ensureBluetoothOn() else log("Without Bluetooth permission, the app cannot do anything.")
     }
 
     @Suppress("MissingPermission")
     private fun ensureBluetoothOn() {
-        val a = Capabilities.adapter(this) ?: return log("Aucun Bluetooth sur ce téléphone.")
+        val a = Capabilities.adapter(this) ?: return log("This phone has no Bluetooth.")
         if (!a.isEnabled) startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), 2) else refreshCaps()
     }
 
-    @Deprecated("Activity sans AndroidX")
+    @Deprecated("Activity without AndroidX")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) = refreshCaps()
 
     private fun refreshCaps() {
@@ -126,7 +126,7 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         capsView.text = caps.report()
         if (node == null && caps.enabled && hasPermissions()) node = BleNode(this, caps, this)
         if (Build.VERSION.SDK_INT in 23..30) {
-            log("Android ${Build.VERSION.RELEASE} : la localisation doit être activée pour trouver les autres téléphones.")
+            log("Android ${Build.VERSION.RELEASE}: Location must be turned on to find other phones.")
         }
         updateButtons()
     }
@@ -143,7 +143,7 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         peers.values.forEach { p ->
             peersBox.addView(Button(this).apply {
                 isAllCaps = false
-                text = "Appeler ${p.address} · ${p.rssi} dBm" + if (p.longRange) " · longue portée" else ""
+                text = "Call ${p.address} · ${p.rssi} dBm" + if (p.longRange) " · long range" else ""
                 setOnClickListener { node?.connect(p) }
             })
         }
@@ -153,7 +153,7 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         val s = Session(link, initiator, identity, myName, this)
         sessions[link] = s
         current = s
-        secureView.text = "Lien ouvert avec ${link.description}\nPoignée de main chiffrée en cours…"
+        secureView.text = "Link open with ${link.description}\nEncrypted handshake in progress…"
         s.start()
     }
 
@@ -166,7 +166,7 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         if (s == talkingSession) stopTalking()
         if (s == current) {
             current = null
-            secureView.text = "Aucune conversation"
+            secureView.text = "No conversation"
             updateButtons()
         }
     }
@@ -176,25 +176,25 @@ class MainActivity : Activity(), NodeListener, SessionListener {
     override fun onSecured(session: Session) {
         current = session
         val k = session.channel!!.keys
-        secureView.text = "🔒 ${k.peerName} — chiffré de bout en bout\n" +
+        secureView.text = "🔒 ${k.peerName} — end-to-end encrypted\n" +
             "X25519 + ML-KEM-1024 · HKDF-SHA-512 · ChaCha20-Poly1305\n" +
-            "Code de sécurité (doit être identique sur les deux écrans) :\n${k.safetyCode}"
-        log("Canal sécurisé avec ${k.peerName}")
+            "Safety code (must match on both screens):\n${k.safetyCode}"
+        log("Secure channel with ${k.peerName}")
         updateButtons()
     }
 
-    override fun onText(session: Session, text: String) = log("${session.channel!!.keys.peerName} : $text")
+    override fun onText(session: Session, text: String) = log("${session.channel!!.keys.peerName}: $text")
 
     override fun onError(session: Session, reason: String) = log("⚠ $reason")
 
     override fun onVoice(session: Session, packet: ByteArray) {
         if (talkingSession != null) return // à l'alternat : on n'écoute pas pendant qu'on parle
-        voiceView.text = "🔊 ${session.channel!!.keys.peerName} parle…"
+        voiceView.text = "🔊 ${session.channel!!.keys.peerName} is talking…"
         (player ?: VoicePlayer().also { player = it }).play(packet)
     }
 
     override fun onVoiceEnd(session: Session) {
-        voiceView.text = "Maintiens le bouton pour parler"
+        voiceView.text = "Hold the button to talk"
     }
 
     // ───────────── Talkie-walkie ─────────────
@@ -208,7 +208,7 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         talkingSession = s
         val longRange = caps.coded && node?.maxRange != false
         val bitrate = VoiceFormat.bitrate(longRange)
-        voiceView.text = "🎙 Tu parles… (AMR ${bitrate / 1000.0} kbit/s, chiffré)"
+        voiceView.text = "🎙 You are talking… (AMR ${bitrate / 1000.0} kbit/s, encrypted)"
         recorder = VoiceRecorder(bitrate) { packet -> pttBtn.post { s.sendVoice(packet) } }
             .also { it.start() }
     }
@@ -220,9 +220,9 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         // Les derniers paquets sont dans la file du fil principal : on signale la fin après eux.
         pttBtn.post {
             s.endVoice()
-            if (s.droppedVoice > 0) log("Voix : ${s.droppedVoice} morceau(x) perdu(s), le lien est trop lent ou trop loin.")
+            if (s.droppedVoice > 0) log("Voice: ${s.droppedVoice} packet(s) lost, the link is too slow or too far.")
             talkingSession = null
-            voiceView.text = "Maintiens le bouton pour parler"
+            voiceView.text = "Hold the button to talk"
         }
     }
 
@@ -235,11 +235,11 @@ class MainActivity : Activity(), NodeListener, SessionListener {
     private fun updateButtons() {
         val n = node
         visibleBtn.isEnabled = n != null && caps.canAdvertise
-        visibleBtn.text = if (n?.visible == true) "Ne plus être visible" else "Être visible"
+        visibleBtn.text = if (n?.visible == true) "Stop being visible" else "Be visible"
         scanBtn.isEnabled = n != null
-        scanBtn.text = if (n?.scanning == true) "Arrêter la recherche" else "Chercher"
+        scanBtn.text = if (n?.scanning == true) "Stop searching" else "Search"
         rangeBtn.visibility = if (caps.coded) View.VISIBLE else View.GONE
-        rangeBtn.text = if (n?.maxRange != false) "Portée : maximale (S8)" else "Portée : rapide (S2)"
+        rangeBtn.text = if (n?.maxRange != false) "Range: maximum (S8)" else "Range: fast (S2)"
         sendBtn.isEnabled = current?.confirmed == true
         pttBtn.isEnabled = current?.confirmed == true
     }
@@ -253,7 +253,7 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         root.addView(capsView)
 
         nameInput = EditText(this).apply {
-            hint = "Ton pseudo (sinon : ${Build.MODEL})"
+            hint = "Your nickname (default: ${Build.MODEL})"
             setSingleLine()
             setText(getSharedPreferences("identite", MODE_PRIVATE).getString("pseudo", ""))
         }
@@ -285,7 +285,7 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         peersBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(peersBox)
 
-        secureView = TextView(this).apply { text = "Aucune conversation"; setPadding(0, pad, 0, pad); textSize = 13f }
+        secureView = TextView(this).apply { text = "No conversation"; setPadding(0, pad, 0, pad); textSize = 13f }
         root.addView(secureView)
 
         logView = TextView(this).apply { textSize = 13f; setTextIsSelectable(true) }
@@ -293,21 +293,21 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
         val bottom = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        input = EditText(this).apply { hint = "Message chiffré" }
+        input = EditText(this).apply { hint = "Encrypted message" }
         sendBtn = Button(this).apply {
-            text = "Envoyer"
+            text = "Send"
             setOnClickListener {
                 val t = input.text.toString().trim()
                 if (t.isNotEmpty() && current?.sendText(t) == true) {
-                    log("Moi : $t"); input.setText("")
+                    log("Me: $t"); input.setText("")
                     scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
                 }
             }
         }
-        voiceView = TextView(this).apply { text = "Maintiens le bouton pour parler"; gravity = Gravity.CENTER }
+        voiceView = TextView(this).apply { text = "Hold the button to talk"; gravity = Gravity.CENTER }
         root.addView(voiceView)
         pttBtn = Button(this).apply {
-            text = "🎙 APPUYER POUR PARLER"
+            text = "🎙 PUSH TO TALK"
             textSize = 18f
             minHeight = (72 * resources.displayMetrics.density).toInt()
             @Suppress("ClickableViewAccessibility")

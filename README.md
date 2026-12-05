@@ -28,8 +28,8 @@ A recent phone advertises in **both** modes at the same time: standard (for olde
 ## Download
 Latest version: [Releases](https://github.com/maythayus/OffGridTalk/releases). Install the APK on **two** phones.
 
-1. On the first phone, tap "Être visible" (be visible).
-2. On the second phone, tap "Chercher" (search), then tap the phone that was found.
+1. On the first phone, tap "Be visible".
+2. On the second phone, tap "Search", then tap the phone that was found.
 3. Check that the safety code is the same on both screens, then hold the button and talk.
 
 ## Build
@@ -39,7 +39,6 @@ Latest version: [Releases](https://github.com/maythayus/OffGridTalk/releases). I
 
 ## Limitations (v0.1)
 - The app must stay open on screen
-- The interface is in French for now
 - Not compatible with Xiaomi "Offline Communication" (closed protocol)
 
 ## Author

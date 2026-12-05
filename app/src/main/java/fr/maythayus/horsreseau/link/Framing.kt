@@ -9,9 +9,9 @@ class Fragmenter {
 
     fun split(message: ByteArray, maxChunk: Int): List<ByteArray> {
         val room = maxChunk - HEADER
-        require(room >= 1) { "paquet trop petit" }
+        require(room >= 1) { "packet too small" }
         val total = (message.size + room - 1) / room
-        require(total in 1..255) { "message trop long pour ce lien" }
+        require(total in 1..255) { "message too long for this link" }
         val id = (nextId++ and 0xff).toByte()
         return (0 until total).map { i ->
             val from = i * room
