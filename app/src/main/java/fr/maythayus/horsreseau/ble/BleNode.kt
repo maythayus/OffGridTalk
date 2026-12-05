@@ -1,0 +1,427 @@
+package fr.maythayus.horsreseau.ble
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattServer
+import android.bluetooth.BluetoothGattServerCallback
+import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.AdvertiseCallback
+import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.AdvertisingSet
+import android.bluetooth.le.AdvertisingSetCallback
+import android.bluetooth.le.AdvertisingSetParameters
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelUuid
+import java.util.ArrayDeque
+import java.util.UUID
+
+/** Un tuyau Bluetooth vers un autre téléphone, qui transporte des morceaux de messages. */
+interface Link {
+    val description: String
+    val maxChunk: Int
+    /** Morceaux en attente d'envoi : sert à jeter la voix en retard plutôt que d'accumuler du délai. */
+    val pending: Int
+    fun send(chunk: ByteArray)
+    fun close()
+}
+
+interface NodeListener {
+    fun onLog(text: String)
+    fun onPeerFound(peer: Peer)
+    fun onLinkReady(link: Link, initiator: Boolean)
+    fun onChunk(link: Link, chunk: ByteArray)
+    fun onLinkClosed(link: Link)
+}
+
+class Peer(val device: BluetoothDevice, val rssi: Int, val longRange: Boolean) {
+    val address: String get() = device.address
+}
+
+/**
+ * Chaque téléphone est à la fois émetteur (on peut le trouver et s'y connecter)
+ * et récepteur (il cherche et se connecte aux autres).
+ * Tous les rappels Bluetooth sont ramenés sur le fil principal.
+ */
+@SuppressLint("MissingPermission")
+class BleNode(private val ctx: Context, private val caps: Capabilities, private val listener: NodeListener) {
+    companion object {
+        val SERVICE: UUID = UUID.fromString("7a1c0e52-3f4b-4b6e-9d2a-5c8e1f0a9b31")
+        val RX: UUID = UUID.fromString("7a1c0e53-3f4b-4b6e-9d2a-5c8e1f0a9b31") // appelant → appelé
+        val TX: UUID = UUID.fromString("7a1c0e54-3f4b-4b6e-9d2a-5c8e1f0a9b31") // appelé → appelant
+        val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        private const val WANTED_MTU = 517
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val manager = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+    private val adapter get() = manager.adapter
+
+    /** Portée maximale (S8, ~125 kbit/s) plutôt que S2 (~500 kbit/s). */
+    var maxRange = true
+
+    // ───────────────────────────── Émission (être trouvé) ─────────────────────────────
+
+    private var server: BluetoothGattServer? = null
+    private val serverLinks = HashMap<String, ServerLink>()
+    private var legacyAdv: AdvertiseCallback? = null
+    private var codedAdv: Any? = null // AdvertisingSetCallback, API 26+
+
+    val visible get() = server != null
+
+    fun startVisible() {
+        if (server != null) return
+        val s = manager.openGattServer(ctx, serverCallback) ?: run { listener.onLog("Serveur GATT indisponible"); return }
+        val service = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        service.addCharacteristic(
+            BluetoothGattCharacteristic(
+                RX,
+                BluetoothGattCharacteristic.PROPERTY_WRITE,
+                BluetoothGattCharacteristic.PERMISSION_WRITE,
+            ),
+        )
+        service.addCharacteristic(
+            BluetoothGattCharacteristic(
+                TX,
+                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                BluetoothGattCharacteristic.PERMISSION_READ,
+            ).apply {
+                addDescriptor(
+                    BluetoothGattDescriptor(
+                        CCCD,
+                        BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
+                    ),
+                )
+            },
+        )
+        s.addService(service)
+        server = s
+        startAdvertising()
+    }
+
+    private fun startAdvertising() {
+        val advertiser = adapter.bluetoothLeAdvertiser ?: run { listener.onLog("Ce téléphone ne peut pas émettre"); return }
+        val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE)).setIncludeDeviceName(false).build()
+
+        // 1) Annonce classique : vue par TOUS les téléphones BLE, même de 2014.
+        val cb = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) =
+                main.post { listener.onLog("Visible (Bluetooth classique)") }.let { }
+            override fun onStartFailure(errorCode: Int) =
+                main.post { listener.onLog("Annonce classique refusée (code $errorCode)") }.let { }
+        }
+        advertiser.startAdvertising(
+            AdvertiseSettings.Builder()
+                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+                .setConnectable(true)
+                .build(),
+            data, cb,
+        )
+        legacyAdv = cb
+
+        // 2) Annonce longue portée en plus, si le téléphone sait le faire (Bluetooth 5, Android 8+).
+        if (Build.VERSION.SDK_INT >= 26 && caps.coded && caps.extendedAdv) {
+            val setCb = object : AdvertisingSetCallback() {
+                override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
+                    main.post {
+                        listener.onLog(
+                            if (status == ADVERTISE_SUCCESS) "Visible en longue portée (Coded PHY, $txPower dBm)"
+                            else "Longue portée refusée (code $status), mode classique seul",
+                        )
+                    }
+                }
+            }
+            advertiser.startAdvertisingSet(
+                AdvertisingSetParameters.Builder()
+                    .setLegacyMode(false)
+                    .setConnectable(true)
+                    .setScannable(false)
+                    .setPrimaryPhy(android.bluetooth.BluetoothDevice.PHY_LE_CODED)
+                    .setSecondaryPhy(android.bluetooth.BluetoothDevice.PHY_LE_CODED)
+                    .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
+                    .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
+                    .build(),
+                data, null, null, null, setCb,
+            )
+            codedAdv = setCb
+        }
+    }
+
+    fun stopVisible() {
+        val advertiser = adapter?.bluetoothLeAdvertiser
+        legacyAdv?.let { advertiser?.stopAdvertising(it) }
+        if (Build.VERSION.SDK_INT >= 26) (codedAdv as? AdvertisingSetCallback)?.let { advertiser?.stopAdvertisingSet(it) }
+        legacyAdv = null; codedAdv = null
+        serverLinks.values.toList().forEach { it.close() }
+        serverLinks.clear()
+        server?.close(); server = null
+    }
+
+    private inner class ServerLink(val device: BluetoothDevice) : Link {
+        var mtu = 23
+        var subscribed = false
+        private val queue = ArrayDeque<ByteArray>()
+        private var busy = false
+
+        override val description get() = "${device.address} (il m'a appelé)"
+        override val maxChunk get() = minOf(mtu, WANTED_MTU) - 3
+        override val pending get() = queue.size
+
+        override fun send(chunk: ByteArray) { queue.add(chunk); pump() }
+
+        fun pump() {
+            if (busy || !subscribed) return
+            val next = queue.poll() ?: return
+            val s = server ?: return
+            val ch = s.getService(SERVICE)?.getCharacteristic(TX) ?: return
+            busy = true
+            val ok = if (Build.VERSION.SDK_INT >= 33) {
+                s.notifyCharacteristicChanged(device, ch, false, next) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                ch.value = next
+                @Suppress("DEPRECATION")
+                s.notifyCharacteristicChanged(device, ch, false)
+            }
+            if (!ok) { busy = false; main.postDelayed({ queue.addFirst(next); pump() }, 20) }
+        }
+
+        fun sent() { busy = false; pump() }
+
+        override fun close() { server?.cancelConnection(device) }
+    }
+
+    private val serverCallback = object : BluetoothGattServerCallback() {
+        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) = main.post {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                serverLinks[device.address] = ServerLink(device)
+                listener.onLog("Appel entrant de ${device.address}")
+            } else {
+                serverLinks.remove(device.address)?.let { listener.onLinkClosed(it) }
+            }
+        }.let { }
+
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) = main.post {
+            serverLinks[device.address]?.mtu = mtu
+        }.let { }
+
+        override fun onCharacteristicWriteRequest(
+            device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic,
+            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?,
+        ) {
+            if (responseNeeded) server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            val v = value ?: return
+            if (characteristic.uuid == RX) main.post { serverLinks[device.address]?.let { listener.onChunk(it, v) } }
+        }
+
+        override fun onDescriptorWriteRequest(
+            device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor,
+            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?,
+        ) {
+            if (responseNeeded) server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            if (descriptor.uuid != CCCD) return
+            val on = value != null && value.isNotEmpty() && value[0].toInt() != 0
+            main.post {
+                val link = serverLinks[device.address] ?: return@post
+                if (on && !link.subscribed) {
+                    link.subscribed = true
+                    listener.onLinkReady(link, initiator = false)
+                    link.pump()
+                }
+            }
+        }
+
+        override fun onDescriptorReadRequest(device: BluetoothDevice, requestId: Int, offset: Int, descriptor: BluetoothGattDescriptor) {
+            server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) = main.post {
+            serverLinks[device.address]?.sent()
+        }.let { }
+    }
+
+    // ───────────────────────────── Recherche ─────────────────────────────
+
+    private var scanCb: ScanCallback? = null
+    val scanning get() = scanCb != null
+
+    fun startScan() {
+        val scanner = adapter.bluetoothLeScanner ?: return
+        val filters = listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build())
+        val sb = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+        if (Build.VERSION.SDK_INT >= 26 && caps.extendedAdv) {
+            // Écoute à la fois les annonces classiques et longue portée.
+            sb.setLegacy(false).setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+        }
+        val cb = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                val longRange = Build.VERSION.SDK_INT >= 26 && result.primaryPhy == BluetoothDevice.PHY_LE_CODED
+                main.post { listener.onPeerFound(Peer(result.device, result.rssi, longRange)) }
+            }
+            override fun onScanFailed(errorCode: Int) {
+                main.post { listener.onLog("Recherche impossible (code $errorCode)"); scanCb = null }
+            }
+        }
+        scanner.startScan(filters, sb.build(), cb)
+        scanCb = cb
+        listener.onLog("Recherche en cours…")
+    }
+
+    fun stopScan() {
+        scanCb?.let { adapter?.bluetoothLeScanner?.stopScan(it) }
+        scanCb = null
+    }
+
+    // ───────────────────────────── Appel sortant ─────────────────────────────
+
+    fun connect(peer: Peer) {
+        stopScan()
+        ClientLink(peer).start()
+    }
+
+    private inner class ClientLink(val peer: Peer) : Link {
+        private var gatt: BluetoothGatt? = null
+        private var rx: BluetoothGattCharacteristic? = null
+        private var mtu = 23
+        private val queue = ArrayDeque<ByteArray>()
+        private var busy = false
+        private var ready = false
+        var phyLabel = "1M"
+
+        override val description get() = "${peer.address} (je l'ai appelé · PHY $phyLabel)"
+        override val maxChunk get() = minOf(mtu, WANTED_MTU) - 3
+        override val pending get() = queue.size
+
+        fun start() {
+            listener.onLog("Connexion à ${peer.address}…")
+            gatt = when {
+                Build.VERSION.SDK_INT >= 26 -> {
+                    var mask = BluetoothDevice.PHY_LE_1M_MASK
+                    if (caps.phy2m) mask = mask or BluetoothDevice.PHY_LE_2M_MASK
+                    if (caps.coded) mask = mask or BluetoothDevice.PHY_LE_CODED_MASK
+                    peer.device.connectGatt(ctx, false, callback, BluetoothDevice.TRANSPORT_LE, mask)
+                }
+                Build.VERSION.SDK_INT >= 23 -> peer.device.connectGatt(ctx, false, callback, BluetoothDevice.TRANSPORT_LE)
+                else -> peer.device.connectGatt(ctx, false, callback)
+            }
+        }
+
+        override fun send(chunk: ByteArray) { queue.add(chunk); pump() }
+
+        private fun pump() {
+            if (busy || !ready) return
+            val g = gatt ?: return
+            val ch = rx ?: return
+            val next = queue.poll() ?: return
+            busy = true
+            val ok = if (Build.VERSION.SDK_INT >= 33) {
+                g.writeCharacteristic(ch, next, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+            } else {
+                ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                @Suppress("DEPRECATION")
+                ch.value = next
+                @Suppress("DEPRECATION")
+                g.writeCharacteristic(ch)
+            }
+            if (!ok) { busy = false; main.postDelayed({ queue.addFirst(next); pump() }, 20) }
+        }
+
+        override fun close() { gatt?.disconnect() }
+
+        private fun preferRange(g: BluetoothGatt) {
+            if (Build.VERSION.SDK_INT >= 26 && caps.coded) {
+                val opt = if (maxRange) BluetoothDevice.PHY_OPTION_S8 else BluetoothDevice.PHY_OPTION_S2
+                g.setPreferredPhy(BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_LE_CODED_MASK, opt)
+            }
+        }
+
+        private fun handleIncoming(value: ByteArray) = main.post { listener.onChunk(this, value) }
+
+        private val callback = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) = main.post {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    if (!g.requestMtu(WANTED_MTU)) g.discoverServices()
+                } else {
+                    g.close()
+                    ready = false
+                    listener.onLog("Déconnecté de ${peer.address} (statut $status)")
+                    listener.onLinkClosed(this@ClientLink)
+                }
+            }.let { }
+
+            override fun onMtuChanged(g: BluetoothGatt, newMtu: Int, status: Int) = main.post {
+                if (status == BluetoothGatt.GATT_SUCCESS) mtu = newMtu
+                g.discoverServices()
+            }.let { }
+
+            override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = main.post {
+                val svc = g.getService(SERVICE)
+                val tx = svc?.getCharacteristic(TX)
+                rx = svc?.getCharacteristic(RX)
+                if (tx == null || rx == null) { listener.onLog("Ce n'est pas un téléphone Hors Réseau"); g.disconnect(); return@post }
+                g.setCharacteristicNotification(tx, true)
+                val d = tx.getDescriptor(CCCD)
+                if (Build.VERSION.SDK_INT >= 33) {
+                    g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    @Suppress("DEPRECATION")
+                    g.writeDescriptor(d)
+                }
+            }.let { }
+
+            override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) = main.post {
+                if (ready) return@post
+                ready = true
+                // Intervalle de connexion court : indispensable pour le débit de la voix.
+                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                preferRange(g)
+                listener.onLinkReady(this@ClientLink, initiator = true)
+                pump()
+            }.let { }
+
+            override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = main.post {
+                busy = false
+                pump()
+            }.let { }
+
+            override fun onPhyUpdate(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) = main.post {
+                phyLabel = when (txPhy) {
+                    BluetoothDevice.PHY_LE_CODED -> if (maxRange) "Coded S8 (portée max)" else "Coded S2"
+                    BluetoothDevice.PHY_LE_2M -> "2M"
+                    else -> "1M"
+                }
+                listener.onLog("Mode radio : $phyLabel")
+            }.let { }
+
+            // Android 13+ : la valeur arrive en paramètre.
+            override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
+                if (c.uuid == TX) handleIncoming(value)
+            }
+
+            // Android 5 à 12.
+            @Deprecated("Remplacée en API 33")
+            override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
+                if (Build.VERSION.SDK_INT < 33 && c.uuid == TX) {
+                    @Suppress("DEPRECATION")
+                    c.value?.copyOf()?.let { handleIncoming(it) }
+                }
+            }
+        }
+    }
+}
