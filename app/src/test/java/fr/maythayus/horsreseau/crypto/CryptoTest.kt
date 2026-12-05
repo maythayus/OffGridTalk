@@ -65,6 +65,57 @@ class CryptoTest {
     }
 }
 
+class TransportRobustnessTest {
+    @Test fun deuxAppelsMelangesSontRejetes() {
+        // Deux liens qui envoient chacun leur ouverture avec le même id de message :
+        // l'ancien code recollait un mélange des deux et la clé ML-KEM arrivait abîmée.
+        val a = HandshakeInitiator(Identity.generate(), "A").hello
+        val b = HandshakeInitiator(Identity.generate(), "B").hello
+        val ca = Fragmenter(java.security.SecureRandom()).split(a, 182)
+        val cb = Fragmenter(java.security.SecureRandom()).split(b, 182).map { it.copyOf().also { c -> c[0] = ca[0][0] } }
+        val r = Reassembler()
+        var out: ByteArray? = null
+        for (i in ca.indices) {
+            out = r.accept(if (i % 2 == 0) ca[i] else cb[i]) ?: out
+        }
+        assertNull(out)
+        assertEquals(1, r.corrupted)
+    }
+
+    @Test fun octetAbimeDetecte() {
+        val msg = Random.nextBytes(1700)
+        val chunks = Fragmenter().split(msg, 100)
+        chunks[5][40] = (chunks[5][40].toInt() xor 0x10).toByte()
+        val r = Reassembler()
+        var out: ByteArray? = null
+        chunks.forEach { out = r.accept(it) ?: out }
+        assertNull(out)
+        assertEquals(1, r.corrupted)
+    }
+
+    @Test fun cleAbimeeDonneUneErreurClaire() {
+        val hello = HandshakeInitiator(Identity.generate(), "A").hello.copyOf()
+        for (i in 66 until 66 + 64) hello[i] = 0xff.toByte() // coefficients hors module
+        try {
+            HandshakeResponder.respond(Identity.generate(), "B", hello)
+            org.junit.Assert.fail("expected ProtocolException")
+        } catch (e: ProtocolException) {
+            org.junit.Assert.assertTrue(e.message!!.contains("damaged"))
+        }
+    }
+
+    @Test fun ancienneVersionRefusee() {
+        val hello = HandshakeInitiator(Identity.generate(), "A").hello.copyOf()
+        hello[1] = 1
+        try {
+            HandshakeResponder.respond(Identity.generate(), "B", hello)
+            org.junit.Assert.fail("expected ProtocolException")
+        } catch (e: ProtocolException) {
+            org.junit.Assert.assertTrue(e.message!!.contains("version"))
+        }
+    }
+}
+
 class VoicePacketTest {
     @Test fun emballageDesTrames() {
         val frames = List(10) { i -> Random.nextBytes(13 + i) }

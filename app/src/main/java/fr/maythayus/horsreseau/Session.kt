@@ -37,14 +37,33 @@ class Session(
 
     fun start() {
         if (initiator) {
-            val hs = HandshakeInitiator(identity, myName)
+            val hs = try {
+                HandshakeInitiator(identity, myName)
+            } catch (e: Exception) {
+                listener.onError(this, e.message ?: e.toString())
+                link.close()
+                return
+            }
             handshake = hs
             sendRaw(hs.hello)
         }
     }
 
     fun onChunk(chunk: ByteArray) {
-        val msg = reassembler.accept(chunk) ?: return
+        val before = reassembler.corrupted
+        val msg = reassembler.accept(chunk)
+        if (msg == null) {
+            if (reassembler.corrupted > before) {
+                listener.onError(
+                    this,
+                    "Bluetooth transfer error: a message arrived damaged and was dropped " +
+                        "(or the other phone runs an older OffGrid Talk)",
+                )
+                // Pendant la poignée de main, un message perdu bloque tout : on raccroche pour rappeler proprement.
+                if (channel == null) link.close()
+            }
+            return
+        }
         try {
             when (msg[0]) {
                 Protocol.HELLO_I -> if (!initiator && channel == null) {
@@ -68,6 +87,7 @@ class Session(
             }
         } catch (e: Exception) {
             listener.onError(this, e.message ?: e.toString())
+            if (channel == null) link.close()
         }
     }
 

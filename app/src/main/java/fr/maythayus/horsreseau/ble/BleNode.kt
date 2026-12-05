@@ -77,6 +77,10 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
 
     private var server: BluetoothGattServer? = null
     private val serverLinks = HashMap<String, ServerLink>()
+    /** MTU négocié avant que le lien soit créé (Android 14+ l'échange dès la connexion). */
+    private val earlyMtu = HashMap<String, Int>()
+    /** Écritures longues (« prepared writes ») en cours de réception, par appareil. */
+    private val preparedWrites = HashMap<String, java.io.ByteArrayOutputStream>()
     private var legacyAdv: AdvertiseCallback? = null
     private var codedAdv: Any? = null // AdvertisingSetCallback, API 26+
 
@@ -208,24 +212,54 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
     private val serverCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) = main.post {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                serverLinks[device.address] = ServerLink(device)
+                // Un nouvel appel du même téléphone remplace l'ancien : jamais deux conversations
+                // qui mélangent leurs morceaux sur la même adresse.
+                serverLinks.remove(device.address)?.let { listener.onLinkClosed(it) }
+                preparedWrites.remove(device.address)
+                serverLinks[device.address] = ServerLink(device).apply {
+                    earlyMtu.remove(device.address)?.let { mtu = it }
+                }
                 listener.onLog("Incoming call from ${device.address}")
             } else {
+                earlyMtu.remove(device.address)
+                preparedWrites.remove(device.address)
                 serverLinks.remove(device.address)?.let { listener.onLinkClosed(it) }
             }
         }.let { }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) = main.post {
-            serverLinks[device.address]?.mtu = mtu
+            val link = serverLinks[device.address]
+            if (link != null) link.mtu = mtu else earlyMtu[device.address] = mtu
         }.let { }
 
         override fun onCharacteristicWriteRequest(
             device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic,
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?,
         ) {
+            val v = value ?: ByteArray(0)
+            if (preparedWrite) {
+                // Écriture longue : le téléphone appelant envoie la valeur en plusieurs morceaux
+                // (offset croissant) puis demande de l'exécuter. On renvoie la valeur reçue, comme
+                // l'exige le protocole, et on ne livre le morceau qu'à l'exécution.
+                if (responseNeeded) server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, v)
+                if (characteristic.uuid != RX) return
+                main.post {
+                    val buf = preparedWrites.getOrPut(device.address) { java.io.ByteArrayOutputStream() }
+                    if (offset == buf.size()) buf.write(v) else preparedWrites.remove(device.address)
+                }
+                return
+            }
             if (responseNeeded) server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
-            val v = value ?: return
+            if (value == null || offset != 0) return
             if (characteristic.uuid == RX) main.post { serverLinks[device.address]?.let { listener.onChunk(it, v) } }
+        }
+
+        override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
+            server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            main.post {
+                val buf = preparedWrites.remove(device.address) ?: return@post
+                if (execute) serverLinks[device.address]?.let { listener.onChunk(it, buf.toByteArray()) }
+            }
         }
 
         override fun onDescriptorWriteRequest(
@@ -288,9 +322,16 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
 
     // ───────────────────────────── Appel sortant ─────────────────────────────
 
+    /** Appels sortants en cours ou établis, par adresse : un seul à la fois vers un même téléphone. */
+    private val clientLinks = HashMap<String, ClientLink>()
+
     fun connect(peer: Peer) {
         stopScan()
-        ClientLink(peer).start()
+        if (clientLinks.containsKey(peer.address)) {
+            listener.onLog("Already calling ${peer.address}…")
+            return
+        }
+        ClientLink(peer).also { clientLinks[peer.address] = it }.start()
     }
 
     private inner class ClientLink(val peer: Peer) : Link {
@@ -318,6 +359,19 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
                 Build.VERSION.SDK_INT >= 23 -> peer.device.connectGatt(ctx, false, callback, BluetoothDevice.TRANSPORT_LE)
                 else -> peer.device.connectGatt(ctx, false, callback)
             }
+            if (gatt == null) {
+                clientLinks.remove(peer.address)
+                listener.onLog("Could not call ${peer.address}")
+                return
+            }
+            // Sans réponse au bout de 20 s, on abandonne pour pouvoir rappeler proprement.
+            main.postDelayed({
+                if (!ready && clientLinks[peer.address] === this) {
+                    clientLinks.remove(peer.address)
+                    gatt?.disconnect(); gatt?.close()
+                    listener.onLog("No answer from ${peer.address}, call cancelled")
+                }
+            }, 20_000)
         }
 
         override fun send(chunk: ByteArray) { queue.add(chunk); pump() }
@@ -358,6 +412,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
                 } else {
                     g.close()
                     ready = false
+                    if (clientLinks[peer.address] === this@ClientLink) clientLinks.remove(peer.address)
                     listener.onLog("Disconnected from ${peer.address} (status $status)")
                     listener.onLinkClosed(this@ClientLink)
                 }

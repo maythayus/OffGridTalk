@@ -125,10 +125,31 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         caps = Capabilities.detect(this)
         capsView.text = caps.report()
         if (node == null && caps.enabled && hasPermissions()) node = BleNode(this, caps, this)
-        if (Build.VERSION.SDK_INT in 23..30) {
-            log("Android ${Build.VERSION.RELEASE}: Location must be turned on to find other phones.")
+        if (needsLocationForScan() && !locationEnabled()) {
+            log("Android ${Build.VERSION.RELEASE}: turn on Location (in the quick settings) to find other phones.")
         }
         updateButtons()
+    }
+
+    /** Android 6 à 11 ne renvoient aucun résultat de recherche Bluetooth si la Localisation est coupée. */
+    private fun needsLocationForScan() = Build.VERSION.SDK_INT in 23..30
+
+    @Suppress("DEPRECATION")
+    private fun locationEnabled(): Boolean = if (Build.VERSION.SDK_INT >= 28) {
+        (getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager).isLocationEnabled
+    } else {
+        android.provider.Settings.Secure.getInt(
+            contentResolver, android.provider.Settings.Secure.LOCATION_MODE,
+            android.provider.Settings.Secure.LOCATION_MODE_OFF,
+        ) != android.provider.Settings.Secure.LOCATION_MODE_OFF
+    }
+
+    /** Renvoie false (et ouvre les réglages) si la recherche ne peut rien trouver faute de Localisation. */
+    private fun checkLocationBeforeScan(): Boolean {
+        if (!needsLocationForScan() || locationEnabled()) return true
+        log("Location is off: Android ${Build.VERSION.RELEASE} cannot find Bluetooth phones without it. Turn it on, then tap Search again.")
+        runCatching { startActivity(Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+        return false
     }
 
     // ───────────── Bluetooth → écran ─────────────
@@ -269,7 +290,10 @@ class MainActivity : Activity(), NodeListener, SessionListener {
         }
         scanBtn = Button(this).apply {
             setOnClickListener {
-                node?.let { if (it.scanning) it.stopScan() else { peers.clear(); peersBox.removeAllViews(); it.startScan() } }
+                node?.let {
+                    if (it.scanning) it.stopScan()
+                    else if (checkLocationBeforeScan()) { peers.clear(); peersBox.removeAllViews(); it.startScan() }
+                }
                 updateButtons()
             }
         }
