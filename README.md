@@ -37,6 +37,15 @@ Latest version: [Releases](https://github.com/maythayus/OffGridTalk/releases). I
 ./gradlew testDebugUnitTest assembleDebug
 ```
 
+### Signed releases
+Pushing a `v*` tag (or publishing a GitHub release with a new `v*` tag) runs
+`.github/workflows/release.yml`: tests, release build, signing with the release key, then the
+APK is attached to the release. The workflow refuses to publish an APK whose signing
+certificate differs from the published one (SHA-256 `249c1cec…afae8e`).
+
+Required repository secrets (Settings → Secrets and variables → Actions):
+`KEYSTORE_BASE64` (the `.jks` file in base64), `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`.
+
 ## Limitations (v0.1)
 - The app must stay open on screen
 - Not compatible with Xiaomi "Offline Communication" (closed protocol)
