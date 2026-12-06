@@ -37,6 +37,8 @@ interface Link {
     val pending: Int
     fun send(chunk: ByteArray)
     fun close()
+    /** Appelé quand l'échange de clés a réussi : on peut alors changer de mode radio sans risque. */
+    fun onSecured() {}
 }
 
 interface NodeListener {
@@ -64,6 +66,13 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         val TX: UUID = UUID.fromString("7a1c0e54-3f4b-4b6e-9d2a-5c8e1f0a9b31") // appelé → appelant
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private const val WANTED_MTU = 517
+        /** Taille maximale d'une valeur d'attribut GATT (norme Bluetooth), même avec un MTU de 517. */
+        private const val MAX_ATTR_LEN = 512
+        /** Renvois d'un même paquet refusé par la radio (changement de mode, encombrement) avant abandon. */
+        private const val MAX_RESEND = 5
+
+        /** Place utile par paquet : MTU moins 3 octets d'en-tête ATT, plafonnée à 512. */
+        fun chunkSize(mtu: Int) = minOf(mtu - 3, MAX_ATTR_LEN)
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -180,41 +189,72 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         var subscribed = false
         private val queue = ArrayDeque<ByteArray>()
         private var busy = false
+        /** Paquet en cours d'envoi, gardé pour le renvoyer si la radio signale un échec. */
+        private var inFlight: ByteArray? = null
+        private var resends = 0
 
         override val description get() = "${device.address} (called me)"
-        override val maxChunk get() = minOf(mtu, WANTED_MTU) - 3
+        override val maxChunk get() = chunkSize(mtu)
         override val pending get() = queue.size
 
         override fun send(chunk: ByteArray) { queue.add(chunk); pump() }
 
         fun pump() {
-            if (busy || !subscribed) return
+            if (busy || !subscribed || closed) return
             val next = queue.poll() ?: return
             val s = server ?: return
             val ch = s.getService(SERVICE)?.getCharacteristic(TX) ?: return
             busy = true
-            val ok = if (Build.VERSION.SDK_INT >= 33) {
-                s.notifyCharacteristicChanged(device, ch, false, next) == android.bluetooth.BluetoothStatusCodes.SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                ch.value = next
-                @Suppress("DEPRECATION")
-                s.notifyCharacteristicChanged(device, ch, false)
+            inFlight = next
+            val ok = try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    s.notifyCharacteristicChanged(device, ch, false, next) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    ch.value = next
+                    @Suppress("DEPRECATION")
+                    s.notifyCharacteristicChanged(device, ch, false)
+                }
+            } catch (e: Exception) {
+                // Un paquet refusé par Android ne doit jamais faire planter l'appli : on le jette.
+                listener.onLog("Bluetooth packet refused (${e.message}), dropped")
+                busy = false; pump(); return
             }
-            if (!ok) { busy = false; main.postDelayed({ queue.addFirst(next); pump() }, 20) }
+            if (!ok) {
+                busy = false
+                if (closed) { queue.clear(); return }
+                main.postDelayed({ if (!closed) { queue.addFirst(next); pump() } }, 20)
+            }
         }
 
-        fun sent() { busy = false; pump() }
+        fun sent(status: Int) {
+            busy = false
+            val last = inFlight
+            inFlight = null
+            if (status != BluetoothGatt.GATT_SUCCESS && last != null && !closed) {
+                // Échec signalé après coup (souvent pendant un changement de mode radio) :
+                // sans renvoi, le message entier arriverait abîmé.
+                if (resends++ < MAX_RESEND) queue.addFirst(last)
+                else { resends = 0; listener.onLog("Bluetooth packet lost after $MAX_RESEND retries (status $status)") }
+            } else resends = 0
+            pump()
+        }
+
+        /** Mis à vrai à la déconnexion : arrête les nouvelles tentatives d'envoi. */
+        var closed = false
 
         override fun close() { server?.cancelConnection(device) }
     }
 
     private val serverCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) = main.post {
+            // Android prévient le serveur de TOUTES les connexions, même celles que nous avons ouvertes
+            // nous-mêmes en appelant : ce n'est pas un appel entrant.
+            if (clientLinks.containsKey(device.address)) return@post
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 // Un nouvel appel du même téléphone remplace l'ancien : jamais deux conversations
                 // qui mélangent leurs morceaux sur la même adresse.
-                serverLinks.remove(device.address)?.let { listener.onLinkClosed(it) }
+                serverLinks.remove(device.address)?.let { it.closed = true; listener.onLinkClosed(it) }
                 preparedWrites.remove(device.address)
                 serverLinks[device.address] = ServerLink(device).apply {
                     earlyMtu.remove(device.address)?.let { mtu = it }
@@ -223,13 +263,14 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
             } else {
                 earlyMtu.remove(device.address)
                 preparedWrites.remove(device.address)
-                serverLinks.remove(device.address)?.let { listener.onLinkClosed(it) }
+                serverLinks.remove(device.address)?.let { it.closed = true; listener.onLinkClosed(it) }
             }
         }.let { }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) = main.post {
             val link = serverLinks[device.address]
             if (link != null) link.mtu = mtu else earlyMtu[device.address] = mtu
+            if (!clientLinks.containsKey(device.address)) listener.onLog("MTU $mtu with ${device.address} (packets of ${chunkSize(mtu)} bytes)")
         }.let { }
 
         override fun onCharacteristicWriteRequest(
@@ -284,7 +325,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         }
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) = main.post {
-            serverLinks[device.address]?.sent()
+            serverLinks[device.address]?.sent(status)
         }.let { }
     }
 
@@ -341,24 +382,21 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         private val queue = ArrayDeque<ByteArray>()
         private var busy = false
         private var ready = false
+        /** Paquet en cours d'envoi, gardé pour le renvoyer si la radio signale un échec. */
+        private var inFlight: ByteArray? = null
+        private var resends = 0
         var phyLabel = "1M"
 
         override val description get() = "${peer.address} (I called · PHY $phyLabel)"
-        override val maxChunk get() = minOf(mtu, WANTED_MTU) - 3
+        override val maxChunk get() = chunkSize(mtu)
         override val pending get() = queue.size
+
+        /** Nouvelles tentatives restantes après une erreur 133 avant la connexion. */
+        private var retries = 2
 
         fun start() {
             listener.onLog("Connecting to ${peer.address}…")
-            gatt = when {
-                Build.VERSION.SDK_INT >= 26 -> {
-                    var mask = BluetoothDevice.PHY_LE_1M_MASK
-                    if (caps.phy2m) mask = mask or BluetoothDevice.PHY_LE_2M_MASK
-                    if (caps.coded) mask = mask or BluetoothDevice.PHY_LE_CODED_MASK
-                    peer.device.connectGatt(ctx, false, callback, BluetoothDevice.TRANSPORT_LE, mask)
-                }
-                Build.VERSION.SDK_INT >= 23 -> peer.device.connectGatt(ctx, false, callback, BluetoothDevice.TRANSPORT_LE)
-                else -> peer.device.connectGatt(ctx, false, callback)
-            }
+            open()
             if (gatt == null) {
                 clientLinks.remove(peer.address)
                 listener.onLog("Could not call ${peer.address}")
@@ -374,6 +412,22 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
             }, 20_000)
         }
 
+        /**
+         * On se connecte sur le PHY où l'annonce a été vue : demander 1M + 2M + Coded d'un coup
+         * fait échouer beaucoup de puces (erreur 133, vu sur Samsung A14). La longue portée est
+         * demandée après la connexion (preferRange).
+         */
+        private fun open() {
+            gatt = when {
+                Build.VERSION.SDK_INT >= 26 -> {
+                    val mask = if (peer.longRange) BluetoothDevice.PHY_LE_CODED_MASK else BluetoothDevice.PHY_LE_1M_MASK
+                    peer.device.connectGatt(ctx, false, callback, BluetoothDevice.TRANSPORT_LE, mask)
+                }
+                Build.VERSION.SDK_INT >= 23 -> peer.device.connectGatt(ctx, false, callback, BluetoothDevice.TRANSPORT_LE)
+                else -> peer.device.connectGatt(ctx, false, callback)
+            }
+        }
+
         override fun send(chunk: ByteArray) { queue.add(chunk); pump() }
 
         private fun pump() {
@@ -382,19 +436,28 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
             val ch = rx ?: return
             val next = queue.poll() ?: return
             busy = true
-            val ok = if (Build.VERSION.SDK_INT >= 33) {
-                g.writeCharacteristic(ch, next, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == android.bluetooth.BluetoothStatusCodes.SUCCESS
-            } else {
-                ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                @Suppress("DEPRECATION")
-                ch.value = next
-                @Suppress("DEPRECATION")
-                g.writeCharacteristic(ch)
+            inFlight = next
+            val ok = try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    g.writeCharacteristic(ch, next, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+                } else {
+                    ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    @Suppress("DEPRECATION")
+                    ch.value = next
+                    @Suppress("DEPRECATION")
+                    g.writeCharacteristic(ch)
+                }
+            } catch (e: Exception) {
+                // Un paquet refusé par Android ne doit jamais faire planter l'appli : on le jette.
+                listener.onLog("Bluetooth packet refused (${e.message}), dropped")
+                busy = false; pump(); return
             }
             if (!ok) { busy = false; main.postDelayed({ queue.addFirst(next); pump() }, 20) }
         }
 
         override fun close() { gatt?.disconnect() }
+
+        override fun onSecured() { gatt?.let { preferRange(it) } }
 
         private fun preferRange(g: BluetoothGatt) {
             if (Build.VERSION.SDK_INT >= 26 && caps.coded) {
@@ -411,6 +474,13 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
                     if (!g.requestMtu(WANTED_MTU)) g.discoverServices()
                 } else {
                     g.close()
+                    // Erreur 133 avant d'être prêt : très fréquente sur Android, une nouvelle tentative suffit souvent.
+                    if (!ready && status == 133 && retries > 0 && clientLinks[peer.address] === this@ClientLink) {
+                        retries--
+                        listener.onLog("Connection error 133, retrying…")
+                        main.postDelayed({ if (clientLinks[peer.address] === this@ClientLink) open() }, 600)
+                        return@post
+                    }
                     ready = false
                     if (clientLinks[peer.address] === this@ClientLink) clientLinks.remove(peer.address)
                     listener.onLog("Disconnected from ${peer.address} (status $status)")
@@ -420,6 +490,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
 
             override fun onMtuChanged(g: BluetoothGatt, newMtu: Int, status: Int) = main.post {
                 if (status == BluetoothGatt.GATT_SUCCESS) mtu = newMtu
+                listener.onLog("MTU $mtu (packets of ${chunkSize(mtu)} bytes)")
                 g.discoverServices()
             }.let { }
 
@@ -445,13 +516,22 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
                 ready = true
                 // Intervalle de connexion court : indispensable pour le débit de la voix.
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
-                preferRange(g)
+                // La longue portée est demandée après l'échange de clés (onSecured) : changer de mode
+                // radio pendant l'envoi des premiers messages coupait la liaison.
                 listener.onLinkReady(this@ClientLink, initiator = true)
                 pump()
             }.let { }
 
             override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = main.post {
                 busy = false
+                val last = inFlight
+                inFlight = null
+                if (status != BluetoothGatt.GATT_SUCCESS && last != null && ready) {
+                    // Échec signalé après coup (souvent pendant un changement de mode radio) :
+                    // sans renvoi, le message entier arriverait abîmé.
+                    if (resends++ < MAX_RESEND) queue.addFirst(last)
+                    else { resends = 0; listener.onLog("Bluetooth packet lost after $MAX_RESEND retries (status $status)") }
+                } else resends = 0
                 pump()
             }.let { }
 

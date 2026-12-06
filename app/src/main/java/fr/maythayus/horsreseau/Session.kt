@@ -13,6 +13,7 @@ interface SessionListener {
     fun onSecured(session: Session)
     fun onText(session: Session, text: String)
     fun onError(session: Session, reason: String)
+    fun onInfo(session: Session, text: String)
     fun onVoice(session: Session, packet: ByteArray)
     fun onVoiceEnd(session: Session)
 }
@@ -46,6 +47,7 @@ class Session(
             }
             handshake = hs
             sendRaw(hs.hello)
+            listener.onInfo(this, "Handshake sent (${hs.hello.size} bytes), waiting for the answer…")
         }
     }
 
@@ -67,11 +69,13 @@ class Session(
         try {
             when (msg[0]) {
                 Protocol.HELLO_I -> if (!initiator && channel == null) {
+                    listener.onInfo(this, "Handshake received (${msg.size} bytes), answering…")
                     val r = HandshakeResponder.respond(identity, myName, msg)
                     sendRaw(r.hello)
                     established(SecureChannel(r.keys))
                 }
                 Protocol.HELLO_R -> handshake?.takeIf { channel == null }?.let { hs ->
+                    listener.onInfo(this, "Answer received (${msg.size} bytes), confirming…")
                     established(SecureChannel(hs.finish(msg)))
                     handshake = null
                 }
