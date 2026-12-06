@@ -18,8 +18,8 @@ android {
         // Android 5.0 (2014) : premier Android capable d'émettre en BLE (mode périphérique).
         minSdk = 21
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
     }
 
     signingConfigs {
