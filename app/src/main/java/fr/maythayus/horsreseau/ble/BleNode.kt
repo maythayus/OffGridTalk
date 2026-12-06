@@ -37,6 +37,8 @@ interface Link {
     val pending: Int
     fun send(chunk: ByteArray)
     fun close()
+    /** Appelé quand l'échange de clés a réussi : on peut alors changer de mode radio sans risque. */
+    fun onSecured() {}
 }
 
 interface NodeListener {
@@ -229,6 +231,9 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
 
     private val serverCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) = main.post {
+            // Android prévient le serveur de TOUTES les connexions, même celles que nous avons ouvertes
+            // nous-mêmes en appelant : ce n'est pas un appel entrant.
+            if (clientLinks.containsKey(device.address)) return@post
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 // Un nouvel appel du même téléphone remplace l'ancien : jamais deux conversations
                 // qui mélangent leurs morceaux sur la même adresse.
@@ -248,6 +253,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) = main.post {
             val link = serverLinks[device.address]
             if (link != null) link.mtu = mtu else earlyMtu[device.address] = mtu
+            if (!clientLinks.containsKey(device.address)) listener.onLog("MTU $mtu with ${device.address} (packets of ${chunkSize(mtu)} bytes)")
         }.let { }
 
         override fun onCharacteristicWriteRequest(
@@ -430,6 +436,8 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
 
         override fun close() { gatt?.disconnect() }
 
+        override fun onSecured() { gatt?.let { preferRange(it) } }
+
         private fun preferRange(g: BluetoothGatt) {
             if (Build.VERSION.SDK_INT >= 26 && caps.coded) {
                 val opt = if (maxRange) BluetoothDevice.PHY_OPTION_S8 else BluetoothDevice.PHY_OPTION_S2
@@ -461,6 +469,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
 
             override fun onMtuChanged(g: BluetoothGatt, newMtu: Int, status: Int) = main.post {
                 if (status == BluetoothGatt.GATT_SUCCESS) mtu = newMtu
+                listener.onLog("MTU $mtu (packets of ${chunkSize(mtu)} bytes)")
                 g.discoverServices()
             }.let { }
 
@@ -486,7 +495,8 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
                 ready = true
                 // Intervalle de connexion court : indispensable pour le débit de la voix.
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
-                preferRange(g)
+                // La longue portée est demandée après l'échange de clés (onSecured) : changer de mode
+                // radio pendant l'envoi des premiers messages coupait la liaison.
                 listener.onLinkReady(this@ClientLink, initiator = true)
                 pump()
             }.let { }

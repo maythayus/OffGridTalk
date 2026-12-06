@@ -123,7 +123,8 @@ class MainActivity : Activity(), NodeListener, SessionListener {
 
     private fun refreshCaps() {
         caps = Capabilities.detect(this)
-        capsView.text = caps.report()
+        val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
+        capsView.text = "OffGrid Talk v$version\n" + caps.report()
         if (node == null && caps.enabled && hasPermissions()) node = BleNode(this, caps, this)
         if (needsLocationForScan() && !locationEnabled()) {
             log("Android ${Build.VERSION.RELEASE}: turn on Location (in the quick settings) to find other phones.")
@@ -201,12 +202,15 @@ class MainActivity : Activity(), NodeListener, SessionListener {
             "X25519 + ML-KEM-1024 · HKDF-SHA-512 · ChaCha20-Poly1305\n" +
             "Safety code (must match on both screens):\n${k.safetyCode}"
         log("Secure channel with ${k.peerName}")
+        session.link.onSecured()
         updateButtons()
     }
 
     override fun onText(session: Session, text: String) = log("${session.channel!!.keys.peerName}: $text")
 
     override fun onError(session: Session, reason: String) = log("⚠ $reason")
+
+    override fun onInfo(session: Session, text: String) = log(text)
 
     override fun onVoice(session: Session, packet: ByteArray) {
         if (talkingSession != null) return // à l'alternat : on n'écoute pas pendant qu'on parle
