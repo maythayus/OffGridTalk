@@ -68,6 +68,8 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         private const val WANTED_MTU = 517
         /** Taille maximale d'une valeur d'attribut GATT (norme Bluetooth), même avec un MTU de 517. */
         private const val MAX_ATTR_LEN = 512
+        /** Renvois d'un même paquet refusé par la radio (changement de mode, encombrement) avant abandon. */
+        private const val MAX_RESEND = 5
 
         /** Place utile par paquet : MTU moins 3 octets d'en-tête ATT, plafonnée à 512. */
         fun chunkSize(mtu: Int) = minOf(mtu - 3, MAX_ATTR_LEN)
@@ -187,6 +189,9 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         var subscribed = false
         private val queue = ArrayDeque<ByteArray>()
         private var busy = false
+        /** Paquet en cours d'envoi, gardé pour le renvoyer si la radio signale un échec. */
+        private var inFlight: ByteArray? = null
+        private var resends = 0
 
         override val description get() = "${device.address} (called me)"
         override val maxChunk get() = chunkSize(mtu)
@@ -200,6 +205,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
             val s = server ?: return
             val ch = s.getService(SERVICE)?.getCharacteristic(TX) ?: return
             busy = true
+            inFlight = next
             val ok = try {
                 if (Build.VERSION.SDK_INT >= 33) {
                     s.notifyCharacteristicChanged(device, ch, false, next) == android.bluetooth.BluetoothStatusCodes.SUCCESS
@@ -221,7 +227,18 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
             }
         }
 
-        fun sent() { busy = false; pump() }
+        fun sent(status: Int) {
+            busy = false
+            val last = inFlight
+            inFlight = null
+            if (status != BluetoothGatt.GATT_SUCCESS && last != null && !closed) {
+                // Échec signalé après coup (souvent pendant un changement de mode radio) :
+                // sans renvoi, le message entier arriverait abîmé.
+                if (resends++ < MAX_RESEND) queue.addFirst(last)
+                else { resends = 0; listener.onLog("Bluetooth packet lost after $MAX_RESEND retries (status $status)") }
+            } else resends = 0
+            pump()
+        }
 
         /** Mis à vrai à la déconnexion : arrête les nouvelles tentatives d'envoi. */
         var closed = false
@@ -308,7 +325,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         }
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) = main.post {
-            serverLinks[device.address]?.sent()
+            serverLinks[device.address]?.sent(status)
         }.let { }
     }
 
@@ -365,6 +382,9 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
         private val queue = ArrayDeque<ByteArray>()
         private var busy = false
         private var ready = false
+        /** Paquet en cours d'envoi, gardé pour le renvoyer si la radio signale un échec. */
+        private var inFlight: ByteArray? = null
+        private var resends = 0
         var phyLabel = "1M"
 
         override val description get() = "${peer.address} (I called · PHY $phyLabel)"
@@ -416,6 +436,7 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
             val ch = rx ?: return
             val next = queue.poll() ?: return
             busy = true
+            inFlight = next
             val ok = try {
                 if (Build.VERSION.SDK_INT >= 33) {
                     g.writeCharacteristic(ch, next, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == android.bluetooth.BluetoothStatusCodes.SUCCESS
@@ -503,6 +524,14 @@ class BleNode(private val ctx: Context, private val caps: Capabilities, private 
 
             override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = main.post {
                 busy = false
+                val last = inFlight
+                inFlight = null
+                if (status != BluetoothGatt.GATT_SUCCESS && last != null && ready) {
+                    // Échec signalé après coup (souvent pendant un changement de mode radio) :
+                    // sans renvoi, le message entier arriverait abîmé.
+                    if (resends++ < MAX_RESEND) queue.addFirst(last)
+                    else { resends = 0; listener.onLog("Bluetooth packet lost after $MAX_RESEND retries (status $status)") }
+                } else resends = 0
                 pump()
             }.let { }
 
